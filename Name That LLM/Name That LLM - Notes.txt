@@ -1,0 +1,179 @@
+https://www.kaggle.com/competitions/name-that-llm
+
+
+
+Setup
+Base logits (illustrative), by family:
+
+gpt: gpt-5.5=2.0, gpt-5.6-luna=1.8, gpt-5.6-sol=0.5, gpt-5.6-terra=0.3, gpt-6-astra=0.2
+glm: glm-5.3=0.1, glm-5.3-flash=−0.2
+
+(claude, gemini families: low logits, say all around −1 to 0 — not shown)
+
+Specialist outputs (computed from text independently):
+
+gpt specialist: gpt-5.5=0.45, luna=0.40, sol=0.08, terra=0.05, astra=0.02
+glm specialist: glm-5.3=0.55, glm-5.3-flash=0.45
+
+strength = 0.20.
+
+[2.0, 1.8, 0.5, 0.3, 0.2] - logits
+p ≈ [0.418, 0.343, 0.093, 0.076, 0.069] - probs (softmax)
+
+1b. Margin. Top-2 = 0.418 and 0.343 → margin = 0.075.
+
+1c. Gate. gate = clip((0.65 − 0.075)/0.65, 0, 1) × 0.20 = clip(0.885, 0,1) × 0.20 = 0.177
+
+1d. Blend. mixed = (1 − 0.177)·p + 0.177·q
+
+gpt-5.5: 0.823×0.418 + 0.177×0.45 = 0.344 + 0.080 = 0.424
+luna: 0.823×0.343 + 0.177×0.40 = 0.282 + 0.071 = 0.353
+sol: 0.823×0.093 + 0.177×0.08 = 0.077 + 0.014 = 0.091
+terra: 0.823×0.076 + 0.177×0.05 = 0.063 + 0.009 = 0.072
+astra: 0.823×0.069 + 0.177×0.02 = 0.057 + 0.004 = 0.061
+
+mixed ≈ [0.424, 0.353, 0.091, 0.072, 0.061]
+
+1e. Write back. Convert mixed to log-space, add the gpt family's total log-mass (so gpt stays as dominant relative to other families as before), overwrite the 5 gpt columns.
+
+Applying log to both sides of softmax equation, and then expressing enumerator through probability + log of sum
+
+z(new) =[2.013, 1.830, 0.474, 0.240, 0.074]
+
+p(i) = e^z(i)/sum( e^z(j)), j = 1, ..., 5
+log(p(i)) = log(e^z(i)/sum(e^z(j))); log(p(i)) = log(e^z(i)) - log(sum(e^z(j))));
+log(e^z(i)) = log(p(i)) + log(sum( e^z(j))))
+z(i) = log(p(i)) + log(sum(e^z(j))))
+sum(e^z(j)old) = sum(e^z(j)new)
+z(i)new = log(p(i)new) + log(sum(e^z(j)old)))
+
+
+This one, I can only mine for ideas — and the useful ones are the sparse views and typography features, which are worth trying on your TF-IDF baseline before the transformer.
+
+Typography features first — most likely to help (punctuation was your strongest signal: char > char_wb).
+
+Shape view second.
+
+Function-word view third.
+
+
+Shape hyperparameters — ngram_range=(2,6) → try (3,6) and (2,5); max_features=60000 → try 100000. One change per run.
+
+C sweep again — the optimal C may have shifted now that the feature space changed. Try {1, 2, 5, 10}.
+
+Then the transformer — 0.342 is a solid improvement, but still well short of the 0.68 ceiling. Shape/typography won't get you there; the transformer is the real jump.
+
+
+
+
+
+Balanced accuracy is the lever. With unequal class counts, naive training will collapse to majority classes. Use class-balanced loss / sampling, and tune per-class thresholds or a calibration step on out-of-fold predictions.
+
+character n-gram TF-IDF + linear models are a strong baseline, and small transformer fine-tunes
+
+
+from sklearn.metrics import balanced_accuracy_score, recall_score
+
+y_true = ['A','A','A','A','B','B','B','C','C','D']
+y_pred = ['A','A','B','A','B','C','B','C','A','A']
+
+print(balanced_accuracy_score(y_true, y_pred))              # 0.479166...
+print(recall_score(y_true, y_pred, average='macro'))        # 0.479166...
+print(recall_score(y_true, y_pred, average=None))           # [0.75, 0.667, 0.5, 0.0]
+
+Do you want I'll attach notebooks with high number of votes to get ideas on implementations for this competition
+
+
+
+
+
+-------------------------------
+
+Got it — I can read the full notebook now. Here's the review.
+
+Verdict: it's a correct, leak-free baseline — and its CV number is trustworthy. But it leaves obvious points on the table.
+CV balanced accuracy: 0.3145 ± 0.0153 under GroupKFold(prompt_id) is the honest bar. Any improvement you make should be measured against this number on the same split. That's your baseline.
+
+What it does right
+GroupKFold(groups=prompt_id) — correct. Validation prompts never appear in train. This is the single most important thing and it's done properly.
+
+scoring='balanced_accuracy' — it scores with the exact competition metric. So the 0.3145 is directly comparable to the leaderboard.
+
+Pipeline + cross_val_score — the vectorizers are fit inside each CV fold on train only, then applied to the fold's validation set. No leakage. When it finally calls model_pipeline.fit(...) on the full train, that's the model used for test — fit on train, predict on test. Correct.
+
+Word + char n-grams — both included: word (1,2) with sublinear_tf, char (3,5). Good.
+
+Submission format — id + model, .parquet, every test row predicted once. Matches the spec.
+
+What it does not do (the low-hanging fruit)
+No class_weight='balanced' on the LogisticRegression. This is the biggest miss. The metric is macro-averaged recall, so rare classes matter as much as common ones — but the classifier is trained to maximize plain likelihood, which favors frequent classes. Adding class_weight='balanced' is a one-word change and typically moves macro recall noticeably. Try this first.
+
+No per-class diagnostics. It reports one aggregate CV number. You can't see which of the 18 models it fails on. Add recall_score(..., average=None) on out-of-fold predictions to get the per-class breakdown — that tells you where to focus (I'd bet the four gemini-*-flash and the five gpt-5.6-* variants are the confusion hotspots).
+
+analyzer='char' instead of char_wb. char_wb pads n-grams at word boundaries, so it doesn't mix fragments across word boundaries. For stylometry it's usually slightly better. Minor, worth an A/B.
+
+max_features caps are arbitrary (25k / 35k). Fine for a baseline, but on only 2,699 training rows these caps may not even bind — worth checking len(vectorizer.vocabulary_) after fit. If they don't bind, the caps do nothing.
+
+No min_df. With only 2,699 docs and char 3–5-grams, you'll get many singleton features. min_df=2 (or 3) reduces noise and shrinks the matrix.
+
+No calibration / no probability-based tie handling. Not needed for a single-label metric, but once you blend with a transformer you'll want predict_proba and class-prior correction.
+
+No ensemble, no transformer. This is the floor. A fine-tuned DeBERTa/RoBERTa on text alone will very likely beat 0.3145, and blending the two usually beats either.
+
+Concrete patched version of the model cell
+python
+from sklearn.metrics import balanced_accuracy_score, recall_score
+from sklearn.model_selection import GroupKFold
+import numpy as np
+
+model_pipeline = Pipeline([
+    ('features', FeatureUnion([
+        ('word_tfidf', TfidfVectorizer(
+            ngram_range=(1, 2), sublinear_tf=True, min_df=2,
+            max_features=50000)),
+        ('char_tfidf', TfidfVectorizer(
+            analyzer='char_wb', ngram_range=(2, 5), sublinear_tf=True,
+            min_df=2, max_features=100000)),
+    ])),
+    ('clf', LogisticRegression(
+        C=2.0, max_iter=2000, class_weight='balanced', n_jobs=-1)),
+])
+
+# Grouped CV with per-class recall diagnostics
+gkf = GroupKFold(n_splits=5)
+oof_pred = np.empty(len(train_df), dtype=object)
+for tr, va in gkf.split(train_df, groups=train_df['prompt_id']):
+    model_pipeline.fit(train_df['text'].iloc[tr].fillna(''),
+                       train_df['model'].iloc[tr])
+    oof_pred[va] = model_pipeline.predict(train_df['text'].iloc[va].fillna(''))
+
+print('OOF balanced accuracy:', balanced_accuracy_score(train_df['model'], oof_pred))
+per_class = recall_score(train_df['model'], oof_pred,
+                         labels=sorted(train_df['model'].unique()),
+                         average=None)
+for name, r in zip(sorted(train_df['model'].unique()), per_class):
+    print(f'{name:22s} {r:.3f}')
+
+# Refit on full train for test prediction
+model_pipeline.fit(train_df['text'].fillna(''), train_df['model'])
+Run this on the same GroupKFold(prompt_id) split and compare to 0.3145. My expectation: class_weight='balanced' alone is worth a few points of macro recall; char_wb + min_df=2 another small bump; the per-class table shows you the confusable families.
+
+Upgrade ladder, in order of expected payoff per unit of effort
+class_weight='balanced' — one argument. Do this now.
+
+Per-class recall table — diagnostic, free.
+
+char_wb + min_df=2, larger/uncapped max_features — small but safe.
+
+Try LinearSVC / ComplementNB / SGDClassifier(loss='modified_huber') — cheap alternatives; linear models are quick to sweep and sometimes one edge out logistic regression on macro recall.
+
+Transformer fine-tune — e.g., microsoft/deberta-v3-small or roberta-base, offline weights vendored as a Kaggle dataset, max_length ~256 (passages are 40–250 words), class-weighted loss or weighted sampler to match the metric, ~5 epochs, GroupKFold. This is the real jump.
+
+Blend TF-IDF-linear probabilities with transformer probabilities; tune blend weight on grouped OOF. Then submit.
+
+Two things to watch
+The starter's test.csv has 3 rows (interactive sample). Don't tune against that. Everything must be judged on grouped OOF CV.
+
+Runtime: the starter is CPU, no GPU, 1m46s. A transformer fine-tune needs GPU and offline weights — plan the vendored-model dataset and confirm the ≤9h budget with 5-fold (or fewer folds + a single full-train fit if time is tight).
+
+Want me to write the full upgraded notebook next (patched baseline cell + transformer fine-tune cell + blend + submission.parquet writer)? Or first send the next reference notebook and we compare approaches before committing to code?
